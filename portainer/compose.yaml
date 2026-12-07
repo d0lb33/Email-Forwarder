@@ -76,9 +76,9 @@ services:
             message = BytesParser(policy=POLICY).parsebytes(raw)
             from_header = message["From"]
             original_from = safe_header(from_header)
+            original_reply_to = safe_header(message["Reply-To"])
             original_date = safe_header(message["Date"])
             subject = safe_header(message["Subject"]) or "(no subject)"
-            recipients = getattr(message["Reply-To"] or from_header, "addresses", ())
             original_senders = getattr(from_header, "addresses", ())
             sender = original_senders[0] if original_senders else None
 
@@ -95,8 +95,6 @@ services:
             name = safe_header(sender.display_name or sender.addr_spec, 100) if sender else "Yahoo Mail"
             message["From"] = Address(f"{name} via Yahoo", addr_spec=yahoo)
             message["To"] = Address(addr_spec=proton)
-            if recipients and recipients[0].username and recipients[0].domain:
-                message["Reply-To"] = recipients[0]
             message["Subject"] = f"[Yahoo] {subject}"
             message["Date"] = formatdate(usegmt=True)
             message["Message-ID"] = f"<yahoo-forward-{delivery_id}@{Address(addr_spec=yahoo).domain}>"
@@ -104,6 +102,9 @@ services:
             message[MARKER] = "yes"
             if original_from:
                 message["X-Original-From"] = original_from
+            if original_reply_to:
+                # Yahoo SMTP can reject messages with an external Reply-To.
+                message["X-Original-Reply-To"] = original_reply_to
             if original_date:
                 message["X-Original-Date"] = original_date
             return message
