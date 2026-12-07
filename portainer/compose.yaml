@@ -42,6 +42,7 @@ services:
         import smtplib
         import ssl
         import time
+        from dataclasses import dataclass, field
         from email.headerregistry import Address
         from email.message import EmailMessage
         from email.parser import BytesParser
@@ -49,6 +50,7 @@ services:
         from html import escape
         from html.parser import HTMLParser
         from pathlib import Path
+        from tempfile import NamedTemporaryFile
         from urllib.parse import quote
 
         CONFIG = Path("/run/forwarder-account")
@@ -61,6 +63,14 @@ services:
         MAX_MESSAGES_PER_PASS = 25
 
 
+        @dataclass(frozen=True)
+        class OutboundAccount:
+            host: str
+            address: str
+            password: str = field(repr=False)
+            replay_uid: int | None = None
+
+
         def read_account():
             yahoo, proton, password = CONFIG.read_text(encoding="utf-8").splitlines()
             yahoo, proton = yahoo.strip(), proton.strip()
@@ -71,6 +81,22 @@ services:
             if yahoo.casefold() == proton.casefold() or not password.strip():
                 raise ValueError("Use a separate Proton address and a Yahoo app password")
             return yahoo, proton, "".join(password.split())
+
+
+        def read_outbound_account(yahoo, proton, yahoo_password):
+            try:
+                address, password, replay = (STATE.parent / "gmail-account").read_text(encoding="utf-8").splitlines()
+            except FileNotFoundError:
+                return OutboundAccount("smtp.mail.yahoo.com", yahoo, yahoo_password)
+            if not re.fullmatch(r"[A-Za-z0-9._+-]+@(?:gmail|googlemail)\.com", address, re.I):
+                raise ValueError("Invalid Gmail sign-in address")
+            if address.casefold() in (yahoo.casefold(), proton.casefold()):
+                raise ValueError("Use a Gmail address distinct from the Yahoo and Proton addresses")
+            if not re.fullmatch(r"[A-Za-z0-9]{16}", password):
+                raise ValueError("Invalid Gmail app password format")
+            if replay and (not re.fullmatch(r"[1-9][0-9]{0,9}", replay) or int(replay) > 4294967295):
+                raise ValueError("Invalid Yahoo Inbox UID for replay")
+            return OutboundAccount("smtp.gmail.com", address, password, int(replay) if replay else None)
 
 
         def safe_header(value, limit=400):
@@ -174,7 +200,7 @@ services:
             return note
 
 
-        def make_forward(raw, yahoo, proton, delivery_id):
+        def make_forward(raw, yahoo, proton, delivery_id, from_address=None):
             message = BytesParser(policy=POLICY).parsebytes(raw)
             from_header = message["From"]
             reply_header = message["Reply-To"]
@@ -184,9 +210,11 @@ services:
             subject = safe_header(message["Subject"]) or "(no subject)"
             original_senders = getattr(from_header, "addresses", ())
             sender = original_senders[0] if original_senders else None
+            from_address = from_address or yahoo
 
             # Keep transport notices for our own forwards from looping back to Proton.
-            own_copy = message[MARKER] == "yes" and sender and sender.addr_spec.casefold() == yahoo.casefold()
+            own_addresses = {yahoo.casefold(), from_address.casefold()}
+            own_copy = message[MARKER] == "yes" and sender and sender.addr_spec.casefold() in own_addresses
             report = message.get_content_type() == "multipart/report"
             own_bounce = report and (MARKER + ": yes").encode() in raw
             if own_copy or own_bounce:
@@ -202,11 +230,11 @@ services:
             )
             message = add_forwarding_details(message, original_from, original_date, subject, reply_address)
             name = safe_header(sender.display_name or sender.addr_spec, 100) if sender else "Yahoo Mail"
-            message["From"] = Address(f"{name} via Yahoo", addr_spec=yahoo)
+            message["From"] = Address(f"{name} via Yahoo", addr_spec=from_address)
             message["To"] = Address(addr_spec=proton)
             message["Subject"] = f"[Yahoo] {subject}"
             message["Date"] = formatdate(usegmt=True)
-            message["Message-ID"] = f"<yahoo-forward-{delivery_id}@{Address(addr_spec=yahoo).domain}>"
+            message["Message-ID"] = f"<yahoo-forward-{delivery_id}@{Address(addr_spec=from_address).domain}>"
             message["Auto-Submitted"] = "auto-generated"
             message[MARKER] = "yes"
             if original_from:
@@ -219,47 +247,80 @@ services:
             return message
 
 
-        def deliver(smtp, message, yahoo, proton, uid):
+        def sync_directory(directory):
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                smtp.send_message(message, from_addr=yahoo, to_addrs=[proton])
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+
+        def store_private_file(path, contents):
+            handle = NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+            temporary = Path(handle.name)
+            try:
+                with handle:
+                    handle.write(contents)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                temporary.replace(path)
+                sync_directory(path.parent)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
+        def archive_rejection(raw, uid, uidvalidity, error):
+            directory = STATE.parent / "rejected"
+            directory.mkdir(mode=0o700, exist_ok=True)
+            sync_directory(directory.parent)
+            archive = directory / f"{uidvalidity}-{uid}.eml"
+            store_private_file(archive, raw)
+            diagnostic = {
+                "uid": uid,
+                "uidvalidity": uidvalidity,
+                "smtp_code": error.smtp_code,
+                "smtp_reply": error.smtp_error.decode("utf-8", errors="replace")[:4096],
+                "date": formatdate(usegmt=True),
+            }
+            store_private_file(archive.with_suffix(".json"), json.dumps(diagnostic).encode("utf-8"))
+            return archive.name
+
+
+        def deliver(smtp, message, raw, uid, uidvalidity):
+            sender = message["From"].addresses[0].addr_spec
+            proton = message["To"].addresses[0].addr_spec
+            try:
+                smtp.send_message(message, from_addr=sender, to_addrs=[proton])
                 return "forwarded"
             except smtplib.SMTPResponseException as error:
-                if error.smtp_code == 552:
-                    subject = f"Forwarding size limit: {message['Subject']}"
-                    body = "Yahoo rejected this forward because it exceeded its message size limit."
-                    result = "sent size-limit notice"
-                elif error.smtp_code == 554 and isinstance(error, smtplib.SMTPDataError):
-                    subject = f"Yahoo forwarding rejected (SMTP 554, UID {uid})"
-                    body = f"Yahoo rejected a forward during SMTP delivery (554). Yahoo Inbox UID {uid}."
-                    result = "sent rejection notice (SMTP 554)"
-                else:
+                code = error.smtp_code
+                if code != 552 and not (isinstance(error, smtplib.SMTPDataError) and 500 <= code < 600):
                     raise
+                filename = archive_rejection(raw, uid, uidvalidity, error)
 
-            # Let later forwards proceed only after Yahoo accepts the notice.
+            # Let later forwards proceed only after the outbound server accepts the notice.
             notice = EmailMessage(policy=POLICY)
-            notice["From"] = Address(addr_spec=yahoo)
+            notice["From"] = Address(addr_spec=sender)
             for name in ("To", "Date", "Message-ID", "Auto-Submitted", MARKER):
                 notice[name] = str(message[name])
-            notice["Subject"] = subject
-            notice.set_content(body + "\n\nThe original email, including attachments, remains in your Yahoo inbox.\n")
-            smtp.send_message(notice, from_addr=yahoo, to_addrs=[proton])
-            return result
+            notice["Subject"] = f"Yahoo forwarding rejected (SMTP {code}, UID {uid})"
+            notice.set_content(
+                f"The outbound server rejected a Yahoo forward with SMTP {code}.\n"
+                f"Unraid saved the original email and its attachments as rejected/{filename}.\n"
+            )
+            smtp.send_message(notice, from_addr=sender, to_addrs=[proton])
+            return f"sent rejection notice (SMTP {code})"
 
 
         def store_cursor(cursor):
-            temporary = STATE.with_suffix(".tmp")
-            with temporary.open("w", encoding="utf-8") as handle:
-                json.dump(cursor, handle)
-                handle.flush()
-                os.fsync(handle.fileno())
-            temporary.replace(STATE)
+            store_private_file(STATE, json.dumps(cursor).encode("utf-8"))
 
 
-        def smtp_connection():
-            return smtplib.SMTP_SSL("smtp.mail.yahoo.com", 465, timeout=25, context=TLS)
+        def smtp_connection(outbound):
+            return smtplib.SMTP_SSL(outbound.host, 465, timeout=25, context=TLS)
 
 
-        def poll(imap, yahoo, proton, password):
+        def poll(imap, yahoo, proton, outbound):
             status, _ = imap.select("INBOX", readonly=True)
             if status != "OK":
                 raise imaplib.IMAP4.error("Could not examine INBOX")
@@ -267,7 +328,7 @@ services:
             # signal arrivals that happened while a search or fetch was running.
             imap.response("EXISTS")
             raw_uidvalidity = imap.response("UIDVALIDITY")[1][0]
-            if not raw_uidvalidity:
+            if not raw_uidvalidity or not raw_uidvalidity.isdigit():
                 raise imaplib.IMAP4.error("Missing mailbox UIDVALIDITY")
             uidvalidity = raw_uidvalidity.decode("ascii")
             account = hashlib.sha256(yahoo.casefold().encode()).hexdigest()
@@ -277,14 +338,16 @@ services:
                 if (cursor["account"], cursor["uidvalidity"]) != (account, uidvalidity):
                     raise RuntimeError("Mailbox identity changed. Review the saved cursor before resuming.")
             else:
+                if outbound.replay_uid:
+                    raise RuntimeError("A Yahoo inbox cursor is required before replaying a UID.")
                 uidnext = imap.response("UIDNEXT")[1][0]
                 if not uidnext:
                     raise imaplib.IMAP4.error("Yahoo did not provide the next inbox UID")
-                with smtp_connection() as smtp:
-                    smtp.login(yahoo, password)
+                with smtp_connection(outbound) as smtp:
+                    smtp.login(outbound.address, outbound.password)
                 cursor = {"account": account, "uidvalidity": uidvalidity, "last_uid": int(uidnext) - 1}
                 store_cursor(cursor)
-                logging.info("Yahoo IMAP and SMTP authenticated. Ready for new INBOX mail.")
+                logging.info("Yahoo IMAP and outbound SMTP authenticated. Ready for new INBOX mail.")
                 return True
 
             start = cursor["last_uid"] + 1
@@ -292,12 +355,17 @@ services:
             if status != "OK":
                 raise imaplib.IMAP4.error("Could not search for new mail")
             uids = sorted(int(value) for value in (matches[0] or b"").split() if int(value) >= start)
-            if not uids:
+            batch = uids[:MAX_MESSAGES_PER_PASS]
+            replayed = cursor.get("replayed_uids", [])
+            replay = outbound.replay_uid
+            if replay and replay < start and replay not in replayed:
+                batch.insert(0, replay)
+            if not batch:
                 return False
 
-            with smtp_connection() as smtp:
-                smtp.login(yahoo, password)
-                for uid in uids[:MAX_MESSAGES_PER_PASS]:
+            with smtp_connection(outbound) as smtp:
+                smtp.login(outbound.address, outbound.password)
+                for uid in batch:
                     status, parts = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
                     if status != "OK":
                         raise imaplib.IMAP4.error("Could not fetch an inbox message")
@@ -306,16 +374,21 @@ services:
                         raise imaplib.IMAP4.error("Yahoo returned an incomplete inbox message")
                     if raw is not None:
                         key = hashlib.sha256(f"{account}:{uidvalidity}:{uid}".encode()).hexdigest()[:32]
-                        message = make_forward(raw, yahoo, proton, key)
+                        message = make_forward(raw, yahoo, proton, key, from_address=outbound.address)
                         if message is not None:
-                            result = deliver(smtp, message, yahoo, proton, uid)
+                            result = deliver(smtp, message, raw, uid, uidvalidity)
                             logging.info("UID %s: %s.", uid, result)
-                    cursor["last_uid"] = uid
+                    elif uid == replay:
+                        logging.warning("Could not replay UID %s because it is no longer in Yahoo INBOX.", uid)
+                    if uid == replay and uid not in replayed:
+                        replayed.append(uid)
+                        cursor["replayed_uids"] = replayed
+                    cursor["last_uid"] = max(cursor["last_uid"], uid)
                     store_cursor(cursor)
             return len(uids) >= MAX_MESSAGES_PER_PASS
 
 
-        def watch_inbox(imap, yahoo, proton, password):
+        def watch_inbox(imap, yahoo, proton, outbound):
             use_idle = "IDLE" in imap.capabilities
             if use_idle:
                 logging.info("Watching Yahoo INBOX with IMAP IDLE.")
@@ -323,7 +396,7 @@ services:
                 logging.warning("Yahoo did not advertise IMAP IDLE. Checking every %s seconds.", POLL_SECONDS)
 
             while True:
-                if poll(imap, yahoo, proton, password) or any(imap.response("EXISTS")[1]):
+                if poll(imap, yahoo, proton, outbound) or any(imap.response("EXISTS")[1]):
                     continue
                 if use_idle:
                     try:
@@ -345,24 +418,26 @@ services:
             os.umask(0o077)
             logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
             yahoo, proton, password = read_account()
+            outbound = read_outbound_account(yahoo, proton, password)
             with STATE.with_suffix(".lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                logging.info("Using %s for outbound mail.", outbound.host)
                 while True:
                     try:
                         with imaplib.IMAP4_SSL("imap.mail.yahoo.com", 993, ssl_context=TLS, timeout=25) as imap:
                             imap.login(yahoo, password)
-                            watch_inbox(imap, yahoo, proton, password)
+                            watch_inbox(imap, yahoo, proton, outbound)
                     except smtplib.SMTPDataError as error:
-                        enhanced = re.match(rb"\s*([245]\.\d{1,3}\.\d{1,3})\b", error.smtp_error)
-                        policy_code = re.search(rb"\[((?:TSS?|PH)\d{2,3})\]", error.smtp_error)
+                        enhanced = re.match(rb"\s*([2456]\.\d{1,3}\.\d{1,3})\b", error.smtp_error)
+                        policy_code = re.search(rb"\[((?:TSS?|PH|BL)\d{2,3})\]", error.smtp_error)
                         codes = [str(error.smtp_code)]
                         codes.extend(match.group(1).decode("ascii")
                                      for match in (enhanced, policy_code) if match)
-                        logging.warning("Yahoo rejected the message (SMTP %s). Retrying in %s seconds.",
+                        logging.warning("Outbound server rejected the message (SMTP %s). Retrying in %s seconds.",
                                         " ".join(codes), POLL_SECONDS)
                         time.sleep(POLL_SECONDS)
                     except (imaplib.IMAP4.error, smtplib.SMTPException, OSError) as error:
-                        logging.warning("Yahoo connection or delivery failed (%s). Retrying in %s seconds.",
+                        logging.warning("Mail connection or delivery failed (%s). Retrying in %s seconds.",
                                         type(error).__name__, POLL_SECONDS)
                         time.sleep(POLL_SECONDS)
 
