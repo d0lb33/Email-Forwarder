@@ -1,6 +1,6 @@
 services:
   yahoo-proton-forwarder:
-    image: python:3.13-slim
+    image: python:3.14-slim
     init: true
     restart: unless-stopped
     user: "65532:65532"
@@ -57,6 +57,8 @@ services:
         POLICY = email.policy.SMTP.clone(cte_type="7bit")
         MARKER = "X-Yahoo-Proton-Forwarder"
         POLL_SECONDS = 90
+        IDLE_REFRESH_SECONDS = 5 * 60
+        MAX_MESSAGES_PER_PASS = 25
 
 
         def read_account():
@@ -255,6 +257,9 @@ services:
             status, _ = imap.select("INBOX", readonly=True)
             if status != "OK":
                 raise imaplib.IMAP4.error("Could not examine INBOX")
+            # The selection reports an initial count. Later EXISTS responses can
+            # signal arrivals that happened while a search or fetch was running.
+            imap.response("EXISTS")
             raw_uidvalidity = imap.response("UIDVALIDITY")[1][0]
             if not raw_uidvalidity:
                 raise imaplib.IMAP4.error("Missing mailbox UIDVALIDITY")
@@ -274,7 +279,7 @@ services:
                 cursor = {"account": account, "uidvalidity": uidvalidity, "last_uid": int(uidnext) - 1}
                 store_cursor(cursor)
                 logging.info("Yahoo IMAP and SMTP authenticated. Ready for new INBOX mail.")
-                return
+                return True
 
             start = cursor["last_uid"] + 1
             status, matches = imap.uid("SEARCH", None, "UID", f"{start}:*")
@@ -282,11 +287,11 @@ services:
                 raise imaplib.IMAP4.error("Could not search for new mail")
             uids = sorted(int(value) for value in (matches[0] or b"").split() if int(value) >= start)
             if not uids:
-                return
+                return False
 
             with smtp_connection() as smtp:
                 smtp.login(yahoo, password)
-                for uid in uids[:25]:
+                for uid in uids[:MAX_MESSAGES_PER_PASS]:
                     status, parts = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
                     if status != "OK":
                         raise imaplib.IMAP4.error("Could not fetch an inbox message")
@@ -301,6 +306,33 @@ services:
                             logging.info("UID %s: %s.", uid, "forwarded" if sent else "sent size-limit notice")
                     cursor["last_uid"] = uid
                     store_cursor(cursor)
+            return len(uids) >= MAX_MESSAGES_PER_PASS
+
+
+        def watch_inbox(imap, yahoo, proton, password):
+            use_idle = "IDLE" in imap.capabilities
+            if use_idle:
+                logging.info("Watching Yahoo INBOX with IMAP IDLE.")
+            else:
+                logging.warning("Yahoo did not advertise IMAP IDLE. Checking every %s seconds.", POLL_SECONDS)
+
+            while True:
+                if poll(imap, yahoo, proton, password) or any(imap.response("EXISTS")[1]):
+                    continue
+                if use_idle:
+                    try:
+                        with imap.idle(duration=IDLE_REFRESH_SECONDS) as notifications:
+                            for kind, _ in notifications:
+                                if kind in ("EXISTS", "BYE"):
+                                    break
+                    except imaplib.IMAP4.abort:
+                        raise
+                    except imaplib.IMAP4.error:
+                        use_idle = False
+                        logging.warning("Yahoo declined IMAP IDLE. Checking every %s seconds.", POLL_SECONDS)
+                    else:
+                        continue
+                time.sleep(POLL_SECONDS)
 
 
         def main():
@@ -313,9 +345,7 @@ services:
                     try:
                         with imaplib.IMAP4_SSL("imap.mail.yahoo.com", 993, ssl_context=TLS, timeout=25) as imap:
                             imap.login(yahoo, password)
-                            while True:
-                                poll(imap, yahoo, proton, password)
-                                time.sleep(POLL_SECONDS)
+                            watch_inbox(imap, yahoo, proton, password)
                     except smtplib.SMTPDataError as error:
                         enhanced = re.match(rb"\s*([245]\.\d{1,3}\.\d{1,3})\b", error.smtp_error)
                         policy_code = re.search(rb"\[((?:TSS?|PH)\d{2,3})\]", error.smtp_error)
