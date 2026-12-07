@@ -13,7 +13,7 @@ This Portainer stack checks Yahoo's Inbox every 90 seconds and sends copies of n
 
 Keep the state directory across stack updates. The forwarder reads Yahoo's Inbox without changing message flags and advances its cursor after Yahoo accepts each forward. If Yahoo rejects an oversized message with SMTP 552, it sends a short notice and leaves the original in Yahoo. Other delivery errors retry the pending message on the next poll. Interrupted SMTP connections can occasionally produce a duplicate. Account credentials and message contents stay out of application logs.
 
-Replies in Proton default to your Yahoo address. To reply to the original sender, check the forwarded message headers for `X-Original-Reply-To` or `X-Original-From`.
+Each forwarded message starts with the original sender, date, subject, and reply address when available. In HTML email, the reply address is a link that opens a new draft with the recipient and subject filled in. You can also copy the address into a new Proton message. Proton's built-in Reply button still addresses the forward's sender, your Yahoo account.
 
 The account file holds the Yahoo app password and is readable by the service user and by Unraid root. Keep it out of shared directories and public backups. To rotate the password, run the helper with the same addresses, recreate the container, and revoke the old password in Yahoo. Stop the stack and revoke the app password to disable forwarding.
 

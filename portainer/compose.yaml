@@ -46,7 +46,10 @@ services:
         from email.message import EmailMessage
         from email.parser import BytesParser
         from email.utils import formatdate
+        from html import escape
+        from html.parser import HTMLParser
         from pathlib import Path
+        from urllib.parse import quote
 
         CONFIG = Path("/run/forwarder-account")
         STATE = Path("/state/cursor.json")
@@ -72,11 +75,109 @@ services:
             return " ".join(str(value or "").split())[:limit]
 
 
+        class HTMLBodyStart(HTMLParser):
+            def __init__(self, content):
+                super().__init__(convert_charrefs=False)
+                self.content = content
+                self.body_offset = None
+                self.fallback_offset = 0
+
+            def absolute_position(self):
+                line, column = self.getpos()
+                start = 0
+                for _ in range(line - 1):
+                    start = self.content.index("\n", start) + 1
+                return start + column
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "body" and self.body_offset is None:
+                    self.body_offset = self.absolute_position() + len(self.get_starttag_text())
+                elif tag == "html":
+                    self.fallback_offset = self.absolute_position() + len(self.get_starttag_text())
+
+            def handle_endtag(self, tag):
+                if tag == "head":
+                    self.fallback_offset = self.content.index(">", self.absolute_position()) + 1
+
+
+        def add_html_details(content, details):
+            parser = HTMLBodyStart(content)
+            try:
+                parser.feed(content)
+            except AssertionError:
+                # Some incoming HTML contains declarations that the parser cannot read.
+                pass
+            offset = parser.body_offset
+            if offset is None:
+                offset = parser.fallback_offset
+            return content[:offset] + details + content[offset:]
+
+
+        def add_forwarding_details(message, sender, sent_date, subject, reply_address):
+            fields = [("From", sender), ("Date", sent_date), ("Subject", subject)]
+            lines = ["---------- Forwarded message ----------"]
+            html_lines = ["<strong>Forwarded message</strong>"]
+            for label, value in fields:
+                if value:
+                    lines.append(f"{label}: {value}")
+                    html_lines.append(f"{label}: {escape(value)}")
+            if reply_address:
+                lines.append(f"Reply to: {reply_address}")
+                reply_subject = subject if subject.casefold().startswith("re:") else f"Re: {subject}"
+                href = f"mailto:{quote(reply_address, safe='@')}?subject={quote(reply_subject, safe='')}"
+                html_lines.append(f'Reply to: <a href="{escape(href)}">{escape(reply_address)}</a>')
+
+            plain_details = "\n".join(lines)
+            html_details = "<div>" + "<br>".join(html_lines) + "</div><hr>"
+            protected = {
+                child
+                for part in message.walk()
+                if part.get_content_type() in ("multipart/signed", "multipart/encrypted")
+                for child in part.walk()
+            }
+            bodies = []
+            for subtype in ("plain", "html"):
+                part = message.get_body((subtype,))
+                if part is None:
+                    continue
+                if part in protected:
+                    bodies.clear()
+                    break
+                try:
+                    content = part.get_content(errors="strict")
+                except (LookupError, UnicodeError):
+                    # Preserve undecodable content and present the details in a new part.
+                    bodies.clear()
+                    break
+                if subtype == "plain":
+                    body = plain_details + "\n\n" + content
+                else:
+                    body = add_html_details(content, html_details)
+                bodies.append((part, body))
+
+            if bodies:
+                for part, body in bodies:
+                    for header in ("Content-Transfer-Encoding", "Content-Length", "Content-MD5"):
+                        del part[header]
+                    part.set_payload(body, charset="utf-8")
+                return message
+
+            note = EmailMessage(policy=POLICY)
+            note.set_content(plain_details)
+            if message.get_content_type() == "multipart/mixed" and message.is_multipart():
+                message.get_payload().insert(0, note)
+                return message
+            note.make_mixed()
+            note.attach(message)
+            return note
+
+
         def make_forward(raw, yahoo, proton, delivery_id):
             message = BytesParser(policy=POLICY).parsebytes(raw)
             from_header = message["From"]
+            reply_header = message["Reply-To"]
             original_from = safe_header(from_header)
-            original_reply_to = safe_header(message["Reply-To"])
+            original_reply_to = safe_header(reply_header)
             original_date = safe_header(message["Date"])
             subject = safe_header(message["Subject"]) or "(no subject)"
             original_senders = getattr(from_header, "addresses", ())
@@ -92,6 +193,12 @@ services:
             for name in set(message.keys()):
                 if name.lower() != "mime-version" and not name.lower().startswith("content-"):
                     del message[name]
+            reply_candidates = (*getattr(reply_header, "addresses", ()), *original_senders)
+            reply_address = next(
+                (address.addr_spec for address in reply_candidates if address.username and address.domain),
+                "",
+            )
+            message = add_forwarding_details(message, original_from, original_date, subject, reply_address)
             name = safe_header(sender.display_name or sender.addr_spec, 100) if sender else "Yahoo Mail"
             message["From"] = Address(f"{name} via Yahoo", addr_spec=yahoo)
             message["To"] = Address(addr_spec=proton)
