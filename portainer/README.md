@@ -11,7 +11,7 @@ This Portainer stack watches Yahoo's Inbox with IMAP IDLE and sends copies of ne
 
 ## Operation
 
-Keep the state directory across stack updates. The forwarder reads Yahoo's Inbox without changing message flags and advances its cursor after Yahoo accepts each forward. If Yahoo rejects an oversized message with SMTP 552, it sends a short notice and leaves the original in Yahoo. Other delivery errors retry the pending message on the next poll. Interrupted SMTP connections can occasionally produce a duplicate. Account credentials and message contents stay out of application logs.
+Keep the state directory across stack updates. The forwarder reads Yahoo's Inbox without changing message flags. If Yahoo rejects an oversized message with SMTP 552 or rejects a message during SMTP submission with 554, the forwarder sends a short notice and leaves the original in Yahoo. The cursor advances only after Yahoo accepts the forward or the notice. Other delivery errors retry the pending message on the next poll. Interrupted SMTP connections can occasionally produce a duplicate. Account credentials and message contents stay out of application logs.
 
 The forwarder checks for missed messages every five minutes while using IMAP IDLE. If Yahoo omits the IDLE capability or declines the IDLE request, the forwarder checks every 90 seconds.
 

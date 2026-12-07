@@ -219,25 +219,31 @@ services:
             return message
 
 
-        def deliver(smtp, message, yahoo, proton):
+        def deliver(smtp, message, yahoo, proton, uid):
             try:
                 smtp.send_message(message, from_addr=yahoo, to_addrs=[proton])
-                return True
+                return "forwarded"
             except smtplib.SMTPResponseException as error:
-                if error.smtp_code != 552:
+                if error.smtp_code == 552:
+                    subject = f"Forwarding size limit: {message['Subject']}"
+                    body = "Yahoo rejected this forward because it exceeded its message size limit."
+                    result = "sent size-limit notice"
+                elif error.smtp_code == 554 and isinstance(error, smtplib.SMTPDataError):
+                    subject = f"Yahoo forwarding rejected (SMTP 554, UID {uid})"
+                    body = f"Yahoo rejected a forward during SMTP delivery (554). Yahoo Inbox UID {uid}."
+                    result = "sent rejection notice (SMTP 554)"
+                else:
                     raise
 
-            # A size refusal should not prevent later messages from being forwarded.
+            # Let later forwards proceed only after Yahoo accepts the notice.
             notice = EmailMessage(policy=POLICY)
-            for name in ("From", "To", "Date", "Message-ID", "Auto-Submitted", MARKER):
+            notice["From"] = Address(addr_spec=yahoo)
+            for name in ("To", "Date", "Message-ID", "Auto-Submitted", MARKER):
                 notice[name] = str(message[name])
-            notice["Subject"] = f"Forwarding size limit: {message['Subject']}"
-            notice.set_content(
-                "Yahoo rejected this forward because it exceeded its message size limit. "
-                "The original email, including attachments, remains in your Yahoo inbox.\n"
-            )
+            notice["Subject"] = subject
+            notice.set_content(body + "\n\nThe original email, including attachments, remains in your Yahoo inbox.\n")
             smtp.send_message(notice, from_addr=yahoo, to_addrs=[proton])
-            return False
+            return result
 
 
         def store_cursor(cursor):
@@ -302,8 +308,8 @@ services:
                         key = hashlib.sha256(f"{account}:{uidvalidity}:{uid}".encode()).hexdigest()[:32]
                         message = make_forward(raw, yahoo, proton, key)
                         if message is not None:
-                            sent = deliver(smtp, message, yahoo, proton)
-                            logging.info("UID %s: %s.", uid, "forwarded" if sent else "sent size-limit notice")
+                            result = deliver(smtp, message, yahoo, proton, uid)
+                            logging.info("UID %s: %s.", uid, result)
                     cursor["last_uid"] = uid
                     store_cursor(cursor)
             return len(uids) >= MAX_MESSAGES_PER_PASS
