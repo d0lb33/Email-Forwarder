@@ -1,0 +1,217 @@
+services:
+  yahoo-proton-forwarder:
+    image: python:3.13-slim
+    init: true
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: /mnt/cache/appdata/yahoo-proton-forwarder/account
+        target: /run/forwarder-account
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/cache/appdata/yahoo-proton-forwarder/state
+        target: /state
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"
+    command:
+      - python
+      - -u
+      - -c
+      - |
+        import email.policy
+        import fcntl
+        import hashlib
+        import imaplib
+        import json
+        import logging
+        import os
+        import smtplib
+        import ssl
+        import time
+        from email.headerregistry import Address
+        from email.message import EmailMessage
+        from email.parser import BytesParser
+        from email.utils import formatdate
+        from pathlib import Path
+
+        CONFIG = Path("/run/forwarder-account")
+        STATE = Path("/state/cursor.json")
+        TLS = ssl.create_default_context()
+        POLICY = email.policy.SMTP.clone(cte_type="7bit")
+        MARKER = "X-Yahoo-Proton-Forwarder"
+        POLL_SECONDS = 90
+
+
+        def read_account():
+            yahoo, proton, password = CONFIG.read_text(encoding="utf-8").splitlines()
+            yahoo, proton = yahoo.strip(), proton.strip()
+            for value in (yahoo, proton):
+                parsed = Address(addr_spec=value)
+                if not value.isascii() or not parsed.username or not parsed.domain:
+                    raise ValueError("Use full ASCII email addresses")
+            if yahoo.casefold() == proton.casefold() or not password.strip():
+                raise ValueError("Use a separate Proton address and a Yahoo app password")
+            return yahoo, proton, "".join(password.split())
+
+
+        def safe_header(value, limit=400):
+            return " ".join(str(value or "").split())[:limit]
+
+
+        def make_forward(raw, yahoo, proton, delivery_id):
+            message = BytesParser(policy=POLICY).parsebytes(raw)
+            from_header = message["From"]
+            original_from = safe_header(from_header)
+            original_date = safe_header(message["Date"])
+            subject = safe_header(message["Subject"]) or "(no subject)"
+            recipients = getattr(message["Reply-To"] or from_header, "addresses", ())
+            original_senders = getattr(from_header, "addresses", ())
+            sender = original_senders[0] if original_senders else None
+
+            # Keep transport notices for our own forwards from looping back to Proton.
+            own_copy = message[MARKER] == "yes" and sender and sender.addr_spec.casefold() == yahoo.casefold()
+            report = message.get_content_type() == "multipart/report"
+            own_bounce = report and (MARKER + ": yes").encode() in raw
+            if own_copy or own_bounce:
+                return None
+
+            for name in set(message.keys()):
+                if name.lower() != "mime-version" and not name.lower().startswith("content-"):
+                    del message[name]
+            name = safe_header(sender.display_name or sender.addr_spec, 100) if sender else "Yahoo Mail"
+            message["From"] = Address(f"{name} via Yahoo", addr_spec=yahoo)
+            message["To"] = Address(addr_spec=proton)
+            if recipients and recipients[0].username and recipients[0].domain:
+                message["Reply-To"] = recipients[0]
+            message["Subject"] = f"[Yahoo] {subject}"
+            message["Date"] = formatdate(usegmt=True)
+            message["Message-ID"] = f"<yahoo-forward-{delivery_id}@{Address(addr_spec=yahoo).domain}>"
+            message["Auto-Submitted"] = "auto-generated"
+            message[MARKER] = "yes"
+            if original_from:
+                message["X-Original-From"] = original_from
+            if original_date:
+                message["X-Original-Date"] = original_date
+            return message
+
+
+        def deliver(smtp, message, yahoo, proton):
+            try:
+                smtp.send_message(message, from_addr=yahoo, to_addrs=[proton])
+                return True
+            except smtplib.SMTPResponseException as error:
+                if error.smtp_code != 552:
+                    raise
+
+            # A size refusal should not prevent later messages from being forwarded.
+            notice = EmailMessage(policy=POLICY)
+            for name in ("From", "To", "Date", "Message-ID", "Auto-Submitted", MARKER):
+                notice[name] = str(message[name])
+            notice["Subject"] = f"Forwarding size limit: {message['Subject']}"
+            notice.set_content(
+                "Yahoo rejected this forward because it exceeded its message size limit. "
+                "The original email, including attachments, remains in your Yahoo inbox.\n"
+            )
+            smtp.send_message(notice, from_addr=yahoo, to_addrs=[proton])
+            return False
+
+
+        def store_cursor(cursor):
+            temporary = STATE.with_suffix(".tmp")
+            with temporary.open("w", encoding="utf-8") as handle:
+                json.dump(cursor, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(STATE)
+
+
+        def smtp_connection():
+            return smtplib.SMTP_SSL("smtp.mail.yahoo.com", 465, timeout=25, context=TLS)
+
+
+        def poll(imap, yahoo, proton, password):
+            status, _ = imap.select("INBOX", readonly=True)
+            if status != "OK":
+                raise imaplib.IMAP4.error("Could not examine INBOX")
+            raw_uidvalidity = imap.response("UIDVALIDITY")[1][0]
+            if not raw_uidvalidity:
+                raise imaplib.IMAP4.error("Missing mailbox UIDVALIDITY")
+            uidvalidity = raw_uidvalidity.decode("ascii")
+            account = hashlib.sha256(yahoo.casefold().encode()).hexdigest()
+
+            if STATE.exists():
+                cursor = json.loads(STATE.read_text(encoding="utf-8"))
+                if (cursor["account"], cursor["uidvalidity"]) != (account, uidvalidity):
+                    raise RuntimeError("Mailbox identity changed. Review the saved cursor before resuming.")
+            else:
+                uidnext = imap.response("UIDNEXT")[1][0]
+                if not uidnext:
+                    raise imaplib.IMAP4.error("Yahoo did not provide the next inbox UID")
+                with smtp_connection() as smtp:
+                    smtp.login(yahoo, password)
+                cursor = {"account": account, "uidvalidity": uidvalidity, "last_uid": int(uidnext) - 1}
+                store_cursor(cursor)
+                logging.info("Yahoo IMAP and SMTP authenticated. Ready for new INBOX mail.")
+                return
+
+            start = cursor["last_uid"] + 1
+            status, matches = imap.uid("SEARCH", None, "UID", f"{start}:*")
+            if status != "OK":
+                raise imaplib.IMAP4.error("Could not search for new mail")
+            uids = sorted(int(value) for value in (matches[0] or b"").split() if int(value) >= start)
+            if not uids:
+                return
+
+            with smtp_connection() as smtp:
+                smtp.login(yahoo, password)
+                for uid in uids[:25]:
+                    status, parts = imap.uid("FETCH", str(uid), "(BODY.PEEK[])")
+                    if status != "OK":
+                        raise imaplib.IMAP4.error("Could not fetch an inbox message")
+                    raw = next((part[1] for part in parts if isinstance(part, tuple)), None)
+                    if raw is None and parts != [None]:
+                        raise imaplib.IMAP4.error("Yahoo returned an incomplete inbox message")
+                    if raw is not None:
+                        key = hashlib.sha256(f"{account}:{uidvalidity}:{uid}".encode()).hexdigest()[:32]
+                        message = make_forward(raw, yahoo, proton, key)
+                        if message is not None:
+                            sent = deliver(smtp, message, yahoo, proton)
+                            logging.info("UID %s: %s.", uid, "forwarded" if sent else "sent size-limit notice")
+                    cursor["last_uid"] = uid
+                    store_cursor(cursor)
+
+
+        def main():
+            os.umask(0o077)
+            logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+            yahoo, proton, password = read_account()
+            with STATE.with_suffix(".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                while True:
+                    try:
+                        with imaplib.IMAP4_SSL("imap.mail.yahoo.com", 993, ssl_context=TLS, timeout=25) as imap:
+                            imap.login(yahoo, password)
+                            while True:
+                                poll(imap, yahoo, proton, password)
+                                time.sleep(POLL_SECONDS)
+                    except (imaplib.IMAP4.error, smtplib.SMTPException, OSError) as error:
+                        logging.warning("Yahoo connection or delivery failed (%s). Retrying in %s seconds.",
+                                        type(error).__name__, POLL_SECONDS)
+                        time.sleep(POLL_SECONDS)
+
+
+        if __name__ == "__main__":
+            main()

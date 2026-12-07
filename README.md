@@ -33,3 +33,6 @@ services:
       - FORWARD_TO_ADDRESS="forwarded@gmail.com"
     restart: unless-stopped
 ```
+## Yahoo-to-Proton stack for Unraid
+
+The [Portainer variant](portainer/README.md) forwards new Inbox mail with attachments, stores its delivery cursor across restarts, and reads the Yahoo app password from a private host file.
