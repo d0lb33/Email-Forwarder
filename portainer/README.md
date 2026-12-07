@@ -21,7 +21,7 @@ Keep the state directory across stack updates. The forwarder reads Yahoo's Inbox
 
 The forwarder checks for missed messages every five minutes while using IMAP IDLE. If Yahoo omits the IDLE capability or declines the IDLE request, the forwarder checks every 90 seconds.
 
-Each forwarded message starts with the original sender, date, subject, and reply address when available. In HTML email, the reply address is a link that opens a new draft with the recipient and subject filled in. You can also copy the address into a new Proton message. Proton's built-in Reply button addresses the Gmail or Yahoo account that sent the forward.
+Each forwarded message starts with the original sender, date, subject, and reply address when available. For forwards sent through Gmail, Proton's Reply button uses the original reply address or the original sender when there is no explicit reply address. For forwards sent through Yahoo SMTP, use the reply address in the forwarding block. In HTML email, the address is a link that opens a new draft with the recipient and subject filled in.
 
 The account file holds the Yahoo app password and is readable by the service user and by Unraid root. Keep it out of shared directories and public backups. To rotate the password, run the helper with the same addresses, recreate the container, and revoke the old password in Yahoo. Stop the stack and revoke the app password to disable forwarding.
 

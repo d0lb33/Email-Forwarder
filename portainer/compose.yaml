@@ -43,6 +43,7 @@ services:
         import ssl
         import time
         from dataclasses import dataclass, field
+        from email.errors import HeaderParseError
         from email.headerregistry import Address
         from email.message import EmailMessage
         from email.parser import BytesParser
@@ -58,6 +59,7 @@ services:
         TLS = ssl.create_default_context()
         POLICY = email.policy.SMTP.clone(cte_type="7bit")
         MARKER = "X-Yahoo-Proton-Forwarder"
+        GMAIL_SMTP_HOST = "smtp.gmail.com"
         POLL_SECONDS = 90
         IDLE_REFRESH_SECONDS = 5 * 60
         MAX_MESSAGES_PER_PASS = 25
@@ -96,7 +98,7 @@ services:
                 raise ValueError("Invalid Gmail app password format")
             if replay and (not re.fullmatch(r"[1-9][0-9]{0,9}", replay) or int(replay) > 4294967295):
                 raise ValueError("Invalid Yahoo Inbox UID for replay")
-            return OutboundAccount("smtp.gmail.com", address, password, int(replay) if replay else None)
+            return OutboundAccount(GMAIL_SMTP_HOST, address, password, int(replay) if replay else None)
 
 
         def safe_header(value, limit=400):
@@ -200,7 +202,7 @@ services:
             return note
 
 
-        def make_forward(raw, yahoo, proton, delivery_id, from_address=None):
+        def make_forward(raw, yahoo, proton, delivery_id, from_address=None, *, include_reply_to=False):
             message = BytesParser(policy=POLICY).parsebytes(raw)
             from_header = message["From"]
             reply_header = message["Reply-To"]
@@ -232,6 +234,13 @@ services:
             name = safe_header(sender.display_name or sender.addr_spec, 100) if sender else "Yahoo Mail"
             message["From"] = Address(f"{name} via Yahoo", addr_spec=from_address)
             message["To"] = Address(addr_spec=proton)
+            if include_reply_to and reply_address and reply_address.isascii():
+                try:
+                    reply_mailbox = Address(addr_spec=reply_address)
+                except (HeaderParseError, ValueError):
+                    pass  # The visible forwarding details remain available for malformed addresses.
+                else:
+                    message["Reply-To"] = reply_mailbox
             message["Subject"] = f"[Yahoo] {subject}"
             message["Date"] = formatdate(usegmt=True)
             message["Message-ID"] = f"<yahoo-forward-{delivery_id}@{Address(addr_spec=from_address).domain}>"
@@ -240,7 +249,6 @@ services:
             if original_from:
                 message["X-Original-From"] = original_from
             if original_reply_to:
-                # Yahoo SMTP can reject messages with an external Reply-To.
                 message["X-Original-Reply-To"] = original_reply_to
             if original_date:
                 message["X-Original-Date"] = original_date
@@ -374,7 +382,11 @@ services:
                         raise imaplib.IMAP4.error("Yahoo returned an incomplete inbox message")
                     if raw is not None:
                         key = hashlib.sha256(f"{account}:{uidvalidity}:{uid}".encode()).hexdigest()[:32]
-                        message = make_forward(raw, yahoo, proton, key, from_address=outbound.address)
+                        message = make_forward(
+                            raw, yahoo, proton, key,
+                            from_address=outbound.address,
+                            include_reply_to=outbound.host == GMAIL_SMTP_HOST,
+                        )
                         if message is not None:
                             result = deliver(smtp, message, raw, uid, uidvalidity)
                             logging.info("UID %s: %s.", uid, result)
